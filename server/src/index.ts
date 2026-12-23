@@ -1,6 +1,7 @@
 import { createApp } from "./app.js";
 import { connectDatabase, disconnectDatabase } from "./config/db.js";
 import { env } from "./config/env.js";
+import { orderSimulator } from "./modules/commerce/services/orderSimulator.js";
 import { logger } from "./utils/logger.js";
 
 async function bootstrap(): Promise<void> {
@@ -34,6 +35,7 @@ async function bootstrap(): Promise<void> {
 
   const shutdown = async (signal: string) => {
     logger.info("Graceful shutdown initiated", { signal });
+    orderSimulator.stopAll();
     server.close(async () => {
       await disconnectDatabase();
       process.exit(0);

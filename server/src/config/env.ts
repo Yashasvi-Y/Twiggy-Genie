@@ -1,12 +1,17 @@
+import fs from "node:fs";
 import dotenv from "dotenv";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { z } from "zod";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-// Load root .env if present (works when running from repo root or server/)
-dotenv.config({ path: path.resolve(__dirname, "../../../.env") });
-dotenv.config();
+const rootEnvPath = path.resolve(__dirname, "../../../.env");
+const localEnvPath = path.resolve(process.cwd(), ".env");
+if (fs.existsSync(rootEnvPath)) {
+  dotenv.config({ path: rootEnvPath });
+} else if (fs.existsSync(localEnvPath)) {
+  dotenv.config({ path: localEnvPath });
+}
 
 const booleanFromEnv = z
   .enum(["true", "false"])

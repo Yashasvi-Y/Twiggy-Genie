@@ -16,7 +16,8 @@
     "build:client": "npm run build --workspace=client",
     "typecheck": "npm run typecheck --workspace=server && npm run typecheck --workspace=client",
     "start": "npm run start --workspace=server",
-    "seed": "npm run seed --workspace=server"
+    "seed": "npm run seed --workspace=server",
+    "test": "npm run test --workspace=server"
   },
   "engines": {
     "node": ">=20.0.0"
