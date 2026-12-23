@@ -130,7 +130,7 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     assert.equal(res.status, 200);
     assert.equal(res.data.database, "connected");
     assert.equal(res.data.modules.commerce, "phase-2-implemented");
-    assert.equal(res.data.modules.mcp, "phase-3-pending");
+    assert.equal(res.data.modules.mcp, "phase-3-implemented");
   });
 
   it("2. Auth lifecycle: signup, duplicate email, login, wrong password, me, profile update", async () => {
@@ -225,13 +225,14 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     });
     assert.equal(badDiet.status, 400);
 
-    // Verify eval token authenticates against /mcp (passes auth -> 501 Phase 3 placeholder)
+    // Verify eval token authenticates against /mcp (passes JWT auth; returns 406/400 without MCP Accept/JSON-RPC body, never 401/501)
     const mcpCheck = await api("/mcp", {
       method: "POST",
       token: res1.data.token,
       body: {},
     });
-    assert.equal(mcpCheck.status, 501);
+    assert.notEqual(mcpCheck.status, 401);
+    assert.notEqual(mcpCheck.status, 501);
   });
 
   it("4. Restaurant search, ETA, menu filtering, and prompt-injection sanitization", async () => {

@@ -17,7 +17,7 @@ commerceRouter.get("/health", (_req, res) => {
     database: getDbStatus(),
     modules: {
       commerce: "phase-2-implemented",
-      mcp: "phase-3-pending",
+      mcp: "phase-3-implemented",
       genie: "phase-4-pending",
     },
     timestamp: new Date().toISOString(),
