@@ -2,6 +2,8 @@ import { Router } from "express";
 import { z } from "zod";
 import { DIETS } from "../../../models/types.js";
 import { requireAuth } from "../../../middleware/auth.js";
+import { requireDatabase } from "../../../middleware/requireDatabase.js";
+import { createRateLimiter } from "../../../middleware/rateLimit.js";
 import {
   getUserOrThrow,
   login,
@@ -44,6 +46,18 @@ const updateProfileSchema = z.object({
 });
 
 export const authRouter = Router();
+const signupRateLimit = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: 30,
+  code: "AUTH_RATE_LIMITED",
+  message: "Too many signup attempts. Try again later.",
+});
+const loginRateLimit = createRateLimiter({
+  windowMs: 15 * 60_000,
+  max: 20,
+  code: "AUTH_RATE_LIMITED",
+  message: "Too many login attempts. Try again later.",
+});
 
 const handleSignup = async (
   req: Parameters<Parameters<typeof authRouter.post>[1]>[0],
@@ -54,21 +68,21 @@ const handleSignup = async (
   res.status(201).json(result);
 };
 
-authRouter.post("/signup", handleSignup);
-authRouter.post("/register", handleSignup);
+authRouter.post("/signup", signupRateLimit, requireDatabase, handleSignup);
+authRouter.post("/register", signupRateLimit, requireDatabase, handleSignup);
 
-authRouter.post("/login", async (req, res) => {
+authRouter.post("/login", loginRateLimit, requireDatabase, async (req, res) => {
   const body = loginSchema.parse(req.body);
   const result = await login(body);
   res.json(result);
 });
 
-authRouter.get("/me", requireAuth, async (req, res) => {
+authRouter.get("/me", requireAuth, requireDatabase, async (req, res) => {
   const user = await getUserOrThrow(req.user!.id);
   res.json({ user: toPublicUser(user) });
 });
 
-authRouter.patch("/profile", requireAuth, async (req, res) => {
+authRouter.patch("/profile", requireAuth, requireDatabase, async (req, res) => {
   const body = updateProfileSchema.parse(req.body);
   const user = await updateUserProfile(req.user!.id, body);
   res.json({ user });

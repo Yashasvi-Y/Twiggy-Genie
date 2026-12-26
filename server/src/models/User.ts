@@ -8,6 +8,7 @@ export interface IUser extends Document {
   passwordHash: string;
   role: "user" | "admin";
   isEvalUser: boolean;
+  isDemoUser: boolean;
   profile: UserProfile;
   address: AddressSnapshot;
   createdAt: Date;
@@ -55,6 +56,7 @@ const userSchema = new Schema<IUser>(
     passwordHash: { type: String, required: true, select: false },
     role: { type: String, enum: ["user", "admin"], default: "user" },
     isEvalUser: { type: Boolean, default: false, index: true },
+    isDemoUser: { type: Boolean, default: false, index: true },
     profile: { type: profileSchema, required: true },
     address: { type: addressSchema, required: true },
   },

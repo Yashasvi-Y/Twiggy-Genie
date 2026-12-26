@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../../../middleware/auth.js";
+import { requireDatabase } from "../../../middleware/requireDatabase.js";
 import {
   addCartItem,
   clearCart,
@@ -22,7 +23,7 @@ const updateItemSchema = z.object({
 
 export const cartRouter = Router();
 
-cartRouter.use(requireAuth);
+cartRouter.use(requireAuth, requireDatabase);
 
 cartRouter.get("/", async (req, res) => {
   const cart = await getCart(req.user!.id);

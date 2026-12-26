@@ -2,6 +2,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { AuthenticatedUser } from "../../../middleware/auth.js";
 import {
   addCartItem,
+  adjustCartItemQuantity,
   cancelOrder,
   getCart,
   getOrder,
@@ -9,23 +10,28 @@ import {
   placeOrder,
   previewOrder,
   searchRestaurants,
+  removeCartItem,
+  updateCartItem,
   type CartView,
   type OrderView,
 } from "../../commerce/services/index.js";
 import { buildUserCatalogContext, runTool } from "./helpers.js";
 import {
   addToCartInputSchema,
+  adjustCartItemQuantityInputSchema,
   cancelOrderInputSchema,
   cancelOrderOutputSchema,
-  cartViewOutputSchema,
+  cartMutationOutputSchema,
   getMenuInputSchema,
   getMenuOutputSchema,
   placeOrderInputSchema,
   placeOrderOutputSchema,
   previewOrderInputSchema,
   previewOrderOutputSchema,
+  removeFromCartInputSchema,
   searchRestaurantsInputSchema,
   searchRestaurantsOutputSchema,
+  setCartItemQuantityInputSchema,
   trackOrderInputSchema,
   trackOrderOutputSchema,
   viewCartOutputSchema,
@@ -35,6 +41,28 @@ function serializeCart(cart: CartView): Record<string, unknown> {
   return {
     ...cart,
     updatedAt: cart.updatedAt ? cart.updatedAt.toISOString() : null,
+  };
+}
+
+async function runCartMutation(
+  userId: string,
+  type: "added" | "quantity_set" | "quantity_adjusted" | "removed",
+  dishId: string,
+  mutate: () => Promise<CartView>
+): Promise<Record<string, unknown>> {
+  const before = await getCart(userId);
+  const previousItem = before.items.find((item) => item.dishId === dishId);
+  const after = await mutate();
+  const currentItem = after.items.find((item) => item.dishId === dishId);
+  return {
+    ...serializeCart(after),
+    cart_operation: {
+      type,
+      dishId,
+      name: currentItem?.name ?? previousItem?.name ?? dishId,
+      previousQuantity: previousItem?.quantity ?? 0,
+      quantity: currentItem?.quantity ?? 0,
+    },
   };
 }
 
@@ -59,7 +87,7 @@ function serializeOrder(order: OrderView): Record<string, unknown> {
 }
 
 /**
- * Registers all 8 Twiggy Genie commerce tools onto the MCP server instance,
+ * Registers the Twiggy Genie commerce tools onto the MCP server instance,
  * strictly scoped to the verified JWT userContext. Delegates all business
  * logic and safety checks directly to existing Commerce services.
  */
@@ -151,9 +179,9 @@ export function registerCommerceTools(
     {
       title: "Add Dish to Cart",
       description:
-        "Add a dish (e.g. dish_id 'D0001') to the authenticated user's cart. Rejects closed restaurants, dietary/allergen violations, and mixing items from different restaurants unless clear_if_different_restaurant is true.",
+        "Add a verified, currently available menu dish to the authenticated user's cart. This increases an existing item's quantity; never use it to reduce or remove an item. Rejects closed restaurants, non-serviceable delivery cities, dietary/allergen violations, and mixing items from different restaurants unless clear_if_different_restaurant is true.",
       inputSchema: addToCartInputSchema,
-      outputSchema: cartViewOutputSchema,
+      outputSchema: cartMutationOutputSchema,
       annotations: {
         readOnlyHint: false,
         destructiveHint: false,
@@ -162,17 +190,90 @@ export function registerCommerceTools(
       },
     },
     async (args) =>
-      runTool(async () => {
-        const cart = await addCartItem(userId, {
-          dishId: args.dish_id,
-          quantity: args.quantity ?? 1,
-          clearIfDifferentRestaurant: args.clear_if_different_restaurant ?? false,
-        });
-        return serializeCart(cart);
-      })
+      runTool(() =>
+        runCartMutation(userId, "added", args.dish_id, () =>
+          addCartItem(userId, {
+            dishId: args.dish_id,
+            quantity: args.quantity ?? 1,
+            clearIfDifferentRestaurant: args.clear_if_different_restaurant ?? false,
+          })
+        )
+      )
   );
 
-  // 4. view_cart
+  // 4. set_cart_item_quantity
+  server.registerTool(
+    "set_cart_item_quantity",
+    {
+      title: "Set Cart Item Quantity",
+      description:
+        "Set an existing cart item's exact total quantity. Use this when the user specifies a target quantity, not add_to_cart, which only increases quantities.",
+      inputSchema: setCartItemQuantityInputSchema,
+      outputSchema: cartMutationOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: true,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        runCartMutation(userId, "quantity_set", args.dish_id, () =>
+          updateCartItem(userId, args.dish_id, args.quantity)
+        )
+      )
+  );
+
+  // 5. adjust_cart_item_quantity
+  server.registerTool(
+    "adjust_cart_item_quantity",
+    {
+      title: "Adjust Cart Item Quantity",
+      description:
+        "Apply a signed change to an existing cart quantity. A negative change reduces it; a positive change increases it; zero total removes the item. Changes below zero are rejected.",
+      inputSchema: adjustCartItemQuantityInputSchema,
+      outputSchema: cartMutationOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        runCartMutation(userId, "quantity_adjusted", args.dish_id, () =>
+          adjustCartItemQuantity(userId, args.dish_id, args.change_by)
+        )
+      )
+  );
+
+  // 6. remove_from_cart
+  server.registerTool(
+    "remove_from_cart",
+    {
+      title: "Remove Dish from Cart",
+      description:
+        "Remove an item completely from the authenticated user's cart. Use this for item removal; do not use cancel_order, which only cancels an already-placed order.",
+      inputSchema: removeFromCartInputSchema,
+      outputSchema: cartMutationOutputSchema,
+      annotations: {
+        readOnlyHint: false,
+        destructiveHint: false,
+        idempotentHint: false,
+        openWorldHint: false,
+      },
+    },
+    async (args) =>
+      runTool(() =>
+        runCartMutation(userId, "removed", args.dish_id, () =>
+          removeCartItem(userId, args.dish_id)
+        )
+      )
+  );
+
+  // 7. view_cart
   server.registerTool(
     "view_cart",
     {
@@ -194,7 +295,7 @@ export function registerCommerceTools(
       })
   );
 
-  // 5. preview_order
+  // 8. preview_order
   server.registerTool(
     "preview_order",
     {
@@ -219,13 +320,13 @@ export function registerCommerceTools(
       })
   );
 
-  // 6. place_order
+  // 9. place_order
   server.registerTool(
     "place_order",
     {
       title: "Place Order",
       description:
-        "Place an order ONLY after obtaining a valid, unexpired, single-use confirmation_id from preview_order and explicit user confirmation. Orders over ₹2,000 require high_value_confirmed: true. Revalidates cart hash, prices, restaurant status, and safety constraints before placing.",
+        "Place an order ONLY after obtaining a valid, unexpired, single-use confirmation_id from preview_order and explicit user confirmation. Orders over ₹2,000 require high_value_confirmed: true. For an order exceeding saved budget, a first call with budget_confirmed: true records budget approval but does not place; a separate later call places it. Revalidates cart hash, prices, restaurant status, and safety constraints before placing.",
       inputSchema: placeOrderInputSchema,
       outputSchema: placeOrderOutputSchema,
       annotations: {
@@ -240,12 +341,13 @@ export function registerCommerceTools(
         const order = await placeOrder(userId, {
           confirmationId: args.confirmation_id,
           highValueConfirmed: args.high_value_confirmed ?? false,
+          budgetConfirmed: args.budget_confirmed ?? false,
         });
         return { order: serializeOrder(order) };
       })
   );
 
-  // 7. track_order
+  // 10. track_order
   server.registerTool(
     "track_order",
     {
@@ -268,7 +370,7 @@ export function registerCommerceTools(
       })
   );
 
-  // 8. cancel_order
+  // 11. cancel_order
   server.registerTool(
     "cancel_order",
     {

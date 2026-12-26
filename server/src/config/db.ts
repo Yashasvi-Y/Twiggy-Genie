@@ -2,6 +2,8 @@ import mongoose from "mongoose";
 import { env } from "./env.js";
 import { logger } from "../utils/logger.js";
 
+mongoose.plugin((schema) => schema.set("bufferCommands", false));
+
 export type DbStatus = "disconnected" | "connected" | "connecting" | "disconnecting";
 
 const STATE_MAP: Record<number, DbStatus> = {
@@ -15,22 +17,44 @@ export function getDbStatus(): DbStatus {
   return STATE_MAP[mongoose.connection.readyState] ?? "disconnected";
 }
 
+mongoose.connection.on("error", (err: Error & { code?: string | number }) => {
+  logger.error("MongoDB connection error", {
+    errorName: err.name,
+    ...(err.code !== undefined ? { errorCode: err.code } : {}),
+  });
+});
+
+mongoose.connection.on("disconnected", () => {
+  logger.warn("MongoDB disconnected");
+});
+
+let connectionAttempt: Promise<void> | null = null;
+
 export async function connectDatabase(): Promise<void> {
-  mongoose.connection.on("error", (err) => {
-    logger.error("MongoDB connection error", { message: err.message });
-  });
+  if (mongoose.connection.readyState === 1) {
+    return;
+  }
+  if (connectionAttempt) {
+    return connectionAttempt;
+  }
+  if (mongoose.connection.readyState === 2) {
+    await mongoose.connection.asPromise();
+    return;
+  }
 
-  mongoose.connection.on("disconnected", () => {
-    logger.warn("MongoDB disconnected");
+  const attempt = mongoose.connect(env.MONGODB_URI).then(() => {
+    logger.info("MongoDB connected", {
+      db: mongoose.connection.name,
+    });
   });
-
-  await mongoose.connect(env.MONGODB_URI, {
-    serverSelectionTimeoutMS: 5000,
-  });
-
-  logger.info("MongoDB connected", {
-    db: mongoose.connection.name,
-  });
+  connectionAttempt = attempt;
+  try {
+    await attempt;
+  } finally {
+    if (connectionAttempt === attempt) {
+      connectionAttempt = null;
+    }
+  }
 }
 
 export async function disconnectDatabase(): Promise<void> {

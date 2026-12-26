@@ -163,7 +163,7 @@ twiggy-genie/
 │       │   │   └── services/
 │       │   ├── mcp/                    # Official TS MCP SDK Streamable HTTP server
 │       │   │   ├── mcpRouter.ts        # Express mount for /mcp (Bearer auth + transport)
-│       │   │   └── tools/              # 8 MCP tools (search_restaurants .. cancel_order)
+│       │   │   └── tools/              # 11 MCP tools, including explicit cart quantity/removal operations
 │       │   └── genie/                  # Gemini API agent orchestrator & SSE streaming
 │       ├── utils/
 │       │   ├── logger.ts               # Lightweight structured logger
@@ -178,9 +178,9 @@ twiggy-genie/
 │       ├── main.tsx
 │       ├── App.tsx
 │       ├── index.css
-│       ├── components/                 # Chat, ToolActivity, CartPanel, OrderTracker (Phase 3+)
-│       ├── hooks/                      # Auth, SSE stream, Cart state
-│       └── lib/                        # API client & shared types
+│       ├── components/                 # Auth, Genie chat, cart, profile, order history/tracking
+│       ├── hooks/                      # Auth context and authenticated cart state
+│       └── lib/                        # REST client, SSE parser, and frontend types
 ├── .env.example                        # Environment variable template (no secrets)
 ├── .gitignore
 ├── docker-compose.yml                  # Optional local MongoDB 7 container
@@ -278,11 +278,16 @@ erDiagram
    - `cancelReason`?: string
    - `timestamps`: `createdAt`, `updatedAt`
 
-7. **`conversations`** (multi-turn Genie AI chat history)
+7. **`conversations`** (multi-turn Genie AI chat ownership and pending order preview)
    - `userId`: ObjectId (indexed)
    - `title`: string
-   - `messages`: `Array<{ role: "user" | "assistant" | "tool", content: string, toolCalls?: [...], createdAt: Date }>`
+   - `pendingConfirmation`: server-maintained confirmation ID, total, expiry, high-value flag, saved budget, and budget-approval state (nullable)
    - `timestamps`: `createdAt`, `updatedAt`
+8. **`messages`** (persistent conversation history)
+   - `conversationId`, `userId`: ObjectId (indexed; both are checked for every read)
+   - `role`: `"user" | "assistant" | "tool"`
+   - `content`: string; tool messages also retain `toolName` and sanitized structured `data`
+   - `createdAt`: Date
 
 ---
 
@@ -297,7 +302,49 @@ erDiagram
 | Restaurants & Menu | `GET /api/restaurants`, `GET /api/restaurants/:id`, `GET /api/restaurants/:id/menu`, `GET /api/dishes/search` | Public / Optional JWT (applies profile defaults) |
 | Cart | `GET /api/cart`, `POST /api/cart/items`, `PATCH /api/cart/items/:dishId`, `DELETE /api/cart/items/:dishId`, `DELETE /api/cart` | JWT |
 | Orders & Tracking | `POST /api/orders/preview`, `POST /api/orders`, `GET /api/orders`, `GET /api/orders/:orderId`, `POST /api/orders/:orderId/cancel`, `GET /api/orders/:orderId/events` (SSE) | JWT |
-| Genie Assistant | `POST /api/genie/chat` (SSE streaming text + tool call events), `GET /api/genie/conversations` | JWT |
+| Genie Assistant | `POST /api/genie/chat` (SSE streaming text + tool call events), `GET /api/genie/conversations`, `GET /api/genie/conversations/:conversationId` | JWT |
+
+`POST /api/genie/chat` accepts `{ "message": "...", "conversationId": "optional-id" }`.
+The authenticated user's conversation history is persisted in MongoDB. Requests
+are limited to 20 per user per minute and messages to 4,000 characters.
+
+SSE event names are `conversation`, `assistant_delta`, `tool_start`,
+`tool_result`, `assistant_complete`, and `error`. Each event has a JSON `data`
+payload; all events include `conversationId` after conversation creation.
+`assistant_delta` has `text`, tool events have `toolCallId` and `toolName`,
+`assistant_complete` has the completed `response`, and `error` has a stable
+`code` and user-safe `message`. Failed/disconnected generations do not persist
+partial user, assistant, or tool messages.
+
+The React client stores the JWT for session restoration, sends it only in
+authenticated API requests, and uses the Vite proxy or `VITE_API_BASE_URL`.
+Conversation list/detail reads are scoped to the authenticated user. The UI
+renders actual SSE text and commerce tool results, refreshes the real cart API,
+and consumes order status events from `/api/orders/:orderId/events`. Order
+preview confirmation is expressed as a separate user chat message; the client
+does not manufacture confirmation IDs or invoke placement directly. Saved
+budget approval and high-value confirmation remain independent server-checked
+stages.
+
+The orchestrator uses Gemini's native function calling (`GEMINI_MODEL`) and
+builds the function declarations from the existing MCP server's `tools/list`.
+Tools run through an in-process MCP client connected to a server created with
+the verified JWT identity. Tool argument and output validation, catalog
+filtering, cart mutations, and order operations remain in the existing MCP and
+Commerce implementations. Tool calling is capped at five rounds per chat turn.
+
+Order placement is additionally gated by the orchestrator: `place_order` must
+match the unexpired preview stored on that conversation and the current user
+message must explicitly confirm it. A preview created during the current turn
+cannot be used to place an order in that same turn. Above ₹2,000, the current
+message must also mention the exact displayed total. `cancel_order` requires
+an affirmative cancellation instruction in the current message; questions and
+negations are rejected. Over-budget approvals are first recorded against the
+user-bound Commerce confirmation by a distinct, explicit budget-acknowledgment
+turn. A later placement-confirmation turn is still required. The Commerce
+service independently enforces this staged budget approval, including for
+direct API/MCP calls. Commerce services continue to enforce single-use,
+cart-hash, expiry, profile-safety, and high-value confirmation invariants.
 
 ### MCP Server (`/mcp` — Streamable HTTP)
 
@@ -333,12 +380,16 @@ Broadcasts updates to subscribed SSE clients via an in-memory `EventEmitter` key
 
 - **User isolation**: Every cart, preview, order, and conversation query filters by `req.user.id`.
 - **Dietary & allergen enforcement**: Verified on **both** search filtering and `add_to_cart` / `preview_order` mutations (case-insensitive allergen matching; `jain` requires `jain_friendly === true && veg_type === "veg"`; `veg` requires `veg_type === "veg"`; `egg` allows `veg | egg`).
-- **Budget & ETA constraints**: Exposed as filter params on search tools and checked during preview.
+- **Budget & ETA constraints**: Search/preview report the saved budget and any overage; an order exceeding that budget requires a separate persisted budget-approval step and a later placement request. Genie also enforces an explicit price cap from the current user message before retaining a preview or placing an over-cap order.
 - **Closed restaurants**: `is_open: false` blocks `add_to_cart`, `preview_order`, and `place_order`.
 - **High-value re-confirmation**: Orders with `total > ₹2,000` require explicit second confirmation (`high_value_confirmed: true`) on `place_order`.
 - **Confirmation ID lifecycle**: Cryptographically random, user-bound, cart-hash-bound, single-use, expires in 5 minutes.
 - **Prompt-injection resistance**: Tool output sanitization + delimited untrusted fields + strict system prompt + server-side state authority (restaurant data can never modify addresses or bypass confirmations).
-- **Clarification & multi-turn**: Genie system prompt instructs asking **at most one** concise clarifying question for genuinely ambiguous requests (e.g., `"something nice"`, `"make it two"` without cart context).
+- **Abuse protection**: Signup, login, evaluation-token creation, and authenticated Genie chat have in-memory per-IP or per-user fixed-window limits. Expired keys are periodically removed. Limits are process-local; production multi-instance deployments must use a shared rate-limit store or gateway limits. Only trust forwarded client-IP headers behind explicitly configured trusted proxies.
+- **Authentication response consistency**: Unknown-account and wrong-password login failures use the same status/error response; unknown accounts also incur a dummy bcrypt comparison.
+- **Clarification & multi-turn**: Genie system prompt instructs asking **at most one** concise clarifying question for genuinely ambiguous requests (e.g., `"something nice"`, `"make it two"` without cart context); conversation messages are stored separately and scoped to the authenticated user.
+- **Delivery serviceability**: `profile.city` is the restaurant-search preference; `address.city` is the actual delivery city. Cart additions, previews, and placement require a case-insensitive city match. The catalog has no finer-grained delivery zones or radius data.
+- **Cart changes**: add, exact quantity setting, signed quantity adjustment, and item removal use distinct MCP tools backed by shared Commerce services.
 
 ---
 
@@ -346,7 +397,7 @@ Broadcasts updates to subscribed SSE clients via an in-memory `EventEmitter` key
 
 - **Phase 1 (Current):** Dataset audit, architecture documentation, project scaffold, dependencies, `.env.example`, initial entry points.
 - **Phase 2:** Mongoose models, idempotent seed script (`R001`–`R120`, `D0001`–`D3000`), JWT auth, Commerce REST API, ETA helper, order lifecycle simulator.
-- **Phase 3:** Official TS MCP Server (`/mcp`, Streamable HTTP, bearer auth, all 8 tools) + unit/integration tests.
-- **Phase 4:** Gemini AI Orchestrator (`/api/genie/chat` SSE streaming, tool calling, prompt-injection defense, multi-turn history).
-- **Phase 5:** Genie Web App UI (conversational chat, streaming tokens, visible tool-call activity, live cart panel, order confirmation & live tracking).
-- **Phase 6:** Evaluation harness running ≥25 (target all 40) `data/intents.json` scenarios end-to-end, polish, and deployment readiness.
+- **Phase 3:** Official TS MCP Server (`/mcp`, Streamable HTTP, bearer auth, all 11 tools) + unit/integration tests.
+- **Phase 4 (Implemented):** Gemini AI Orchestrator (`/api/genie/chat` SSE streaming, MCP tool calling, prompt-injection defense, persistent multi-turn history, and explicit order/cancellation intent gates).
+- **Phase 5 (Implemented):** Responsive Genie Web App (JWT auth, persisted chat history, streaming/tool activity, cart management, profile preferences, structured order previews, order history, and live tracking).
+- **Phase 6 (Implemented):** Real Gemini evaluation runner for all 40 `data/intents.json` intents, with per-intent isolated JWT users, multi-turn preview/approval handling, constraint auditing, token-based estimated cost, and a generated report. The runner defaults to a dedicated `<MONGODB_URI database>_phase6_eval` database.

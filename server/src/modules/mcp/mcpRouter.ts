@@ -1,13 +1,14 @@
 import { Router, type Request, type Response } from "express";
 import { StreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/streamableHttp.js";
 import { requireAuth } from "../../middleware/auth.js";
+import { requireDatabase } from "../../middleware/requireDatabase.js";
 import { logger } from "../../utils/logger.js";
 import { createMcpServer } from "./createMcpServer.js";
 
 export const mcpRouter = Router();
 
 // Authenticate EVERY request to /mcp with the user's JWT bearer token
-mcpRouter.use(requireAuth);
+mcpRouter.use(requireAuth, requireDatabase);
 
 /**
  * Stateless Streamable HTTP MCP endpoint (POST /mcp).

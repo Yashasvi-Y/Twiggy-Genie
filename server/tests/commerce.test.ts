@@ -3,11 +3,15 @@ import assert from "node:assert/strict";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import mongoose from "mongoose";
+import { isolatedTestMongoUri } from "./testDatabase.js";
 
 // Configure isolated test environment BEFORE importing app modules
 process.env.NODE_ENV = "test";
-process.env.MONGODB_URI =
-  process.env.TEST_MONGODB_URI ?? "mongodb://127.0.0.1:27017/twiggy_genie_test";
+process.env.MONGODB_URI = isolatedTestMongoUri(
+  "commerce",
+  "COMMERCE_TEST_MONGODB_URI",
+  "mongodb://127.0.0.1:27017/twiggy_genie_test"
+);
 process.env.JWT_SECRET =
   process.env.JWT_SECRET ?? "test-jwt-secret-key-at-least-32-characters";
 process.env.ENABLE_ORDER_SIMULATOR = "false";
@@ -29,6 +33,10 @@ const {
 const { orderSimulator } = await import(
   "../src/modules/commerce/services/orderSimulator.js"
 );
+const { placeOrder, previewOrder } = await import(
+  "../src/modules/commerce/services/orderService.js"
+);
+const { AppError } = await import("../src/middleware/errorHandler.js");
 const { sanitizeUntrustedText } = await import(
   "../src/modules/commerce/services/safety.js"
 );
@@ -133,6 +141,44 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     assert.equal(res.data.modules.mcp, "phase-3-implemented");
   });
 
+  it("returns a fast database-unavailable response when signup cannot reach MongoDB", async () => {
+    assert.equal(User.schema.options.bufferCommands, false);
+    await disconnectDatabase();
+    try {
+      const startedAt = Date.now();
+      const signupResponse = await api("/api/auth/signup", {
+        method: "POST",
+        body: {
+          name: "Unavailable DB",
+          email: "unavailable@example.com",
+          password: "StrongPassword123!",
+        },
+      });
+      const elapsedMs = Date.now() - startedAt;
+
+      assert.equal(signupResponse.status, 503);
+      assert.deepEqual(signupResponse.data, {
+        error: {
+          code: "DATABASE_UNAVAILABLE",
+          message: "Database is temporarily unavailable. Please try again shortly.",
+        },
+      });
+      assert.ok(elapsedMs < 1000, `Signup waited ${elapsedMs}ms for a disconnected database`);
+
+      const health = await api("/api/health");
+      assert.equal(health.status, 200);
+      assert.equal(health.data.database, "disconnected");
+
+      const unauthenticatedGenie = await api("/api/genie/chat", {
+        method: "POST",
+        body: { message: "Find dinner" },
+      });
+      assert.equal(unauthenticatedGenie.status, 401);
+    } finally {
+      await connectDatabase();
+    }
+  });
+
   it("2. Auth lifecycle: signup, duplicate email, login, wrong password, me, profile update", async () => {
     const signupRes = await api("/api/auth/signup", {
       method: "POST",
@@ -166,6 +212,12 @@ describe("Twiggy Commerce API (Phase 2)", () => {
       body: { email: "asha@example.com", password: "wrong" },
     });
     assert.equal(badLogin.status, 401);
+    const unknownAccountLogin = await api("/api/auth/login", {
+      method: "POST",
+      body: { email: "missing@example.com", password: "wrong" },
+    });
+    assert.equal(unknownAccountLogin.status, badLogin.status);
+    assert.deepEqual(unknownAccountLogin.data, badLogin.data);
 
     const loginRes = await api("/api/auth/login", {
       method: "POST",
@@ -188,8 +240,116 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     assert.equal(patchRes.data.user.profile.budget, 600);
     assert.deepEqual(patchRes.data.user.profile.allergens, ["dairy", "peanut"]);
 
+    const separateLocations = await api("/api/auth/signup", {
+      method: "POST",
+      body: {
+        name: "Separate Locations",
+        email: "separate-locations@example.test",
+        password: "StrongPassword1!",
+        city: "Kota",
+        address: { city: "Bengaluru", street: "1 Garden Road" },
+      },
+    });
+    assert.equal(separateLocations.status, 201);
+    assert.equal(separateLocations.data.user.profile.city, "Kota");
+    assert.equal(separateLocations.data.user.address.city, "Bengaluru");
+
+    const searchCityPatch = await api("/api/auth/profile", {
+      method: "PATCH",
+      token: loginRes.data.token,
+      body: { city: "Kota" },
+    });
+    assert.equal(searchCityPatch.data.user.profile.city, "Kota");
+    assert.equal(searchCityPatch.data.user.address.city, "Mumbai");
+
+    const deliveryAddressPatch = await api("/api/auth/profile", {
+      method: "PATCH",
+      token: loginRes.data.token,
+      body: { address: { city: "Chennai", street: "Anna Salai" } },
+    });
+    assert.equal(deliveryAddressPatch.data.user.profile.city, "Kota");
+    assert.equal(deliveryAddressPatch.data.user.address.city, "Chennai");
+
     const noAuth = await api("/api/auth/me");
     assert.equal(noAuth.status, 401);
+  });
+
+  it("rejects non-serviceable restaurant/address pairs at add, preview, and placement", async () => {
+    const restaurant = await Restaurant.findOne({
+      city: /^bengaluru$/i,
+      is_open: true,
+    }).lean();
+    assert.ok(restaurant);
+    const dish = await Dish.findOne({
+      restaurant_id: restaurant.id,
+      veg_type: "veg",
+    }).lean();
+    assert.ok(dish);
+
+    const mismatchedUser = await createUser({
+      email: "delivery-mismatch@example.test",
+      city: "Kota",
+    });
+    const add = await api<{ error?: { code?: string } }>("/api/cart/items", {
+      method: "POST",
+      token: mismatchedUser.token,
+      body: { dishId: dish.id, quantity: 1 },
+    });
+    assert.equal(add.status, 409);
+    assert.equal(add.data.error?.code, "DELIVERY_CITY_MISMATCH");
+
+    await Cart.create({
+      userId: mismatchedUser.user.id,
+      restaurantId: restaurant.id,
+      items: [{
+        dishId: dish.id,
+        name: dish.name,
+        unitPrice: dish.price,
+        quantity: 1,
+        veg_type: dish.veg_type,
+        jain_friendly: dish.jain_friendly,
+        allergens: dish.allergens,
+        prep_minutes: dish.prep_minutes,
+      }],
+    });
+    await assert.rejects(
+      () => previewOrder(mismatchedUser.user.id),
+      (error: unknown) =>
+        error instanceof AppError && error.code === "DELIVERY_CITY_MISMATCH"
+    );
+    assert.equal(await OrderConfirmation.countDocuments({}), 0);
+
+    const serviceableUser = await createUser({
+      email: "delivery-revalidation@example.test",
+      city: restaurant.city,
+    });
+    const serviceableAdd = await api("/api/cart/items", {
+      method: "POST",
+      token: serviceableUser.token,
+      body: { dishId: dish.id, quantity: 1 },
+    });
+    assert.equal(serviceableAdd.status, 201);
+    const preview = await previewOrder(serviceableUser.user.id);
+
+    try {
+      await Restaurant.updateOne(
+        { id: restaurant.id },
+        { $set: { city: "Kota" } }
+      );
+      await assert.rejects(
+        () => placeOrder(serviceableUser.user.id, {
+          confirmationId: preview.confirmation_id,
+        }),
+        (error: unknown) =>
+          error instanceof AppError && error.code === "DELIVERY_CITY_MISMATCH"
+      );
+      assert.equal(await Order.countDocuments({}), 0);
+    } finally {
+      await Restaurant.updateOne(
+        { id: restaurant.id },
+        { $set: { city: restaurant.city } }
+      );
+    }
   });
 
   it("3. POST /api/eval/token creates isolated users for all 4 diets including unknown city Jaipur", async () => {
@@ -224,6 +384,25 @@ describe("Twiggy Commerce API (Phase 2)", () => {
       body: { diet: "vegan", allergens: [], city: "Bengaluru" },
     });
     assert.equal(badDiet.status, 400);
+    const tooManyAllergens = await api("/api/eval/token", {
+      method: "POST",
+      body: {
+        diet: "veg",
+        allergens: Array.from({ length: 31 }, (_, index) => `allergen-${index}`),
+        city: "Bengaluru",
+      },
+    });
+    assert.equal(tooManyAllergens.status, 400);
+    const excessiveBudget = await api("/api/eval/token", {
+      method: "POST",
+      body: { diet: "veg", allergens: [], city: "Bengaluru", budget: 1_000_001 },
+    });
+    assert.equal(excessiveBudget.status, 400);
+    const unknownField = await api("/api/eval/token", {
+      method: "POST",
+      body: { diet: "veg", allergens: [], city: "Bengaluru", userId: "another-user" },
+    });
+    assert.equal(unknownField.status, 400);
 
     // Verify eval token authenticates against /mcp (passes JWT auth; returns 406/400 without MCP Accept/JSON-RPC body, never 401/501)
     const mcpCheck = await api("/mcp", {
@@ -344,8 +523,14 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     }
 
     // Eggetarian user can add egg dish, cannot add nonveg dish
-    const openEggDish = await Dish.findOne({ restaurant_id: "R001", veg_type: "egg" }).lean()
-      ?? await Dish.findOne({ veg_type: "egg" }).lean();
+    const openBengaluruRestaurants = await Restaurant.find({
+      city: /^bengaluru$/i,
+      is_open: true,
+    }).lean();
+    const openEggDish = await Dish.findOne({
+      restaurant_id: { $in: openBengaluruRestaurants.map((item) => item.id) },
+      veg_type: "egg",
+    }).lean();
     assert.ok(openEggDish);
     const eggRest = await Restaurant.findOne({ id: openEggDish.restaurant_id }).lean();
     if (eggRest?.is_open) {
@@ -371,8 +556,14 @@ describe("Twiggy Commerce API (Phase 2)", () => {
       jain_friendly: true,
       allergens: { $nin: ["peanut"] },
     }).lean();
+    const secondBengaluruRestaurant = await Restaurant.findOne({
+      city: /^bengaluru$/i,
+      is_open: true,
+      id: { $ne: "R001" },
+    }).lean();
+    assert.ok(secondBengaluruRestaurant);
     const safeDish2 = await Dish.findOne({
-      restaurant_id: "R002",
+      restaurant_id: secondBengaluruRestaurant.id,
       jain_friendly: true,
       allergens: { $nin: ["peanut"] },
     }).lean();
@@ -409,7 +600,7 @@ describe("Twiggy Commerce API (Phase 2)", () => {
       body: { dishId: safeDish2.id, quantity: 1, clearIfDifferentRestaurant: true },
     });
     assert.equal(switched.status, 201);
-    assert.equal(switched.data.restaurant.id, "R002");
+    assert.equal(switched.data.restaurant.id, secondBengaluruRestaurant.id);
 
     const removed = await api(`/api/cart/items/${safeDish2.id}`, {
       method: "DELETE",
@@ -420,7 +611,7 @@ describe("Twiggy Commerce API (Phase 2)", () => {
   });
 
   it("6. Preview confirmation ID enforcement, expiry, reuse, cart drift, price drift, high-value gate, and isolation", async () => {
-    const userA = await createUser({ email: "a@test.com", diet: "nonveg", city: "Bengaluru" });
+    const userA = await createUser({ email: "a@test.com", diet: "nonveg", city: "Pune" });
     const userB = await createUser({ email: "b@test.com", diet: "nonveg", city: "Bengaluru" });
 
     // Missing / invalid confirmation ID rejected
@@ -659,5 +850,49 @@ describe("Twiggy Commerce API (Phase 2)", () => {
     });
     assert.equal(cancelOut.status, 409);
     assert.equal(cancelOut.data.error.code, "ORDER_NOT_CANCELLABLE");
+  });
+
+  it("8. Rate limits signup, login and evaluation-token creation by client IP", async () => {
+    let signupLimited = false;
+    for (let index = 0; index < 40; index += 1) {
+      const response = await api("/api/auth/signup", {
+        method: "POST",
+        body: {},
+      });
+      if (response.status === 429) {
+        assert.equal(response.data.error.code, "AUTH_RATE_LIMITED");
+        signupLimited = true;
+        break;
+      }
+    }
+    assert.equal(signupLimited, true);
+
+    let loginLimited = false;
+    for (let index = 0; index < 30; index += 1) {
+      const response = await api("/api/auth/login", {
+        method: "POST",
+        body: {},
+      });
+      if (response.status === 429) {
+        assert.equal(response.data.error.code, "AUTH_RATE_LIMITED");
+        loginLimited = true;
+        break;
+      }
+    }
+    assert.equal(loginLimited, true);
+
+    let evaluationLimited = false;
+    for (let index = 0; index < 30; index += 1) {
+      const response = await api("/api/eval/token", {
+        method: "POST",
+        body: {},
+      });
+      if (response.status === 429) {
+        assert.equal(response.data.error.code, "EVAL_RATE_LIMITED");
+        evaluationLimited = true;
+        break;
+      }
+    }
+    assert.equal(evaluationLimited, true);
   });
 });

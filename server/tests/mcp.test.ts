@@ -4,12 +4,16 @@ import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import mongoose from "mongoose";
 import jwt from "jsonwebtoken";
+import { isolatedTestMongoUri } from "./testDatabase.js";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 
 process.env.NODE_ENV = "test";
-process.env.MONGODB_URI =
-  process.env.TEST_MONGODB_URI ?? "mongodb://127.0.0.1:27017/twiggy_genie_mcp_test";
+process.env.MONGODB_URI = isolatedTestMongoUri(
+  "mcp",
+  "MCP_TEST_MONGODB_URI",
+  "mongodb://127.0.0.1:27017/twiggy_genie_mcp_test"
+);
 process.env.JWT_SECRET =
   process.env.JWT_SECRET ?? "test-jwt-secret-key-at-least-32-characters";
 process.env.ENABLE_ORDER_SIMULATOR = "false";
@@ -159,7 +163,7 @@ describe("Twiggy MCP Server — Streamable HTTP /mcp (Phase 3)", () => {
     assert.equal(delRes.status, 405);
   });
 
-  it("2. Lists all 8 registered tools with typed input and output schemas", async () => {
+  it("2. Lists all registered tools with typed input and output schemas", async () => {
     const token = await mintEvalToken({
       diet: "veg",
       allergens: ["peanut"],
@@ -348,17 +352,77 @@ describe("Twiggy MCP Server — Streamable HTTP /mcp (Phase 3)", () => {
     }
   });
 
+  it("uses distinct exact, relative, and removal operations for cart quantities", async () => {
+    const token = await mintEvalToken({
+      diet: "veg",
+      city: "Bengaluru",
+    });
+    const { client, transport } = await createMcpClient(token);
+    try {
+      const restaurant = await Restaurant.findOne({
+        city: /^bengaluru$/i,
+        is_open: true,
+      }).lean();
+      assert.ok(restaurant);
+      const evalUser = await User.findOne({ isEvalUser: true }).lean();
+      assert.ok(evalUser);
+      const dish = await Dish.findOne({
+        restaurant_id: restaurant.id,
+        veg_type: "veg",
+      }).lean();
+      assert.ok(dish);
+
+      const added = await client.callTool({
+        name: "add_to_cart",
+        arguments: { dish_id: dish.id, quantity: 2 },
+      });
+      assert.ok(!added.isError);
+
+      const set = await client.callTool({
+        name: "set_cart_item_quantity",
+        arguments: { dish_id: dish.id, quantity: 3 },
+      });
+      assert.equal(parseToolPayload(set).items[0].quantity, 3);
+
+      const reduced = await client.callTool({
+        name: "adjust_cart_item_quantity",
+        arguments: { dish_id: dish.id, change_by: -1 },
+      });
+      assert.equal(parseToolPayload(reduced).items[0].quantity, 2);
+
+      const underflow = await client.callTool({
+        name: "adjust_cart_item_quantity",
+        arguments: { dish_id: dish.id, change_by: -3 },
+      });
+      assert.equal(underflow.isError, true);
+      assert.equal(parseToolPayload(underflow).error.code, "INVALID_QUANTITY");
+      assert.equal(
+        (await Cart.findOne({ userId: evalUser._id }))?.items[0]?.quantity,
+        2
+      );
+
+      const removed = await client.callTool({
+        name: "remove_from_cart",
+        arguments: { dish_id: dish.id },
+      });
+      assert.equal(parseToolPayload(removed).items.length, 0);
+    } finally {
+      await client.close();
+      await transport.close();
+    }
+  });
+
   it("5. Full preview -> confirmation -> place -> track -> cancel flow, plus expiry, reuse, high-value gate, and isolation", async () => {
     const tokenA = await mintEvalToken({
       diet: "nonveg",
       allergens: [],
-      city: "Bengaluru",
+      city: "Pune",
       budget: 400,
     });
     const tokenB = await mintEvalToken({
       diet: "nonveg",
       allergens: [],
-      city: "Bengaluru",
+      city: "Pune",
       budget: 1000,
     });
 
@@ -435,6 +499,20 @@ describe("Twiggy MCP Server — Streamable HTTP /mcp (Phase 3)", () => {
       const prev2 = parseToolPayload(
         await a.client.callTool({ name: "preview_order", arguments: {} })
       );
+      assert.equal(prev2.exceeds_user_budget, true);
+      const budgetApproval = await a.client.callTool({
+        name: "place_order",
+        arguments: {
+          confirmation_id: prev2.confirmation_id,
+          budget_confirmed: true,
+        },
+      });
+      assert.equal(budgetApproval.isError, true);
+      assert.equal(
+        parseToolPayload(budgetApproval).error.code,
+        "BUDGET_RECONFIRMATION_RECORDED"
+      );
+
       const placedRes = await a.client.callTool({
         name: "place_order",
         arguments: {
@@ -509,6 +587,20 @@ describe("Twiggy MCP Server — Streamable HTTP /mcp (Phase 3)", () => {
       assert.equal(
         parseToolPayload(bigNoConfirm).error.code,
         "HIGH_VALUE_RECONFIRMATION_REQUIRED"
+      );
+
+      const bigBudgetApproval = await a.client.callTool({
+        name: "place_order",
+        arguments: {
+          confirmation_id: bigPrev.confirmation_id,
+          high_value_confirmed: true,
+          budget_confirmed: true,
+        },
+      });
+      assert.equal(bigBudgetApproval.isError, true);
+      assert.equal(
+        parseToolPayload(bigBudgetApproval).error.code,
+        "BUDGET_RECONFIRMATION_RECORDED"
       );
 
       const bigOk = await a.client.callTool({

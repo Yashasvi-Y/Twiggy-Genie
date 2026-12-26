@@ -17,6 +17,7 @@ export interface IOrderConfirmation extends Document {
   pricing: PricingSummary;
   etaMinutes: number;
   requiresHighValueReconfirm: boolean;
+  budgetConfirmed: boolean;
   used: boolean;
   usedAt: Date | null;
   expiresAt: Date;
@@ -62,6 +63,7 @@ const orderConfirmationSchema = new Schema<IOrderConfirmation>(
     pricing: { type: pricingSchema, required: true },
     etaMinutes: { type: Number, required: true, min: 1 },
     requiresHighValueReconfirm: { type: Boolean, default: false },
+    budgetConfirmed: { type: Boolean, default: false },
     used: { type: Boolean, default: false },
     usedAt: { type: Date, default: null },
     expiresAt: { type: Date, required: true },

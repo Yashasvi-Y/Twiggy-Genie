@@ -20,6 +20,7 @@ import { getUserOrThrow } from "./authService.js";
 import { calculatePricing } from "./cartService.js";
 import { orderSimulator } from "./orderSimulator.js";
 import { assertDishSafety, sanitizeUntrustedText } from "./safety.js";
+import { assertRestaurantCanDeliverToAddress } from "./deliveryService.js";
 
 function computeCartVersionHash(params: {
   userId: string;
@@ -71,6 +72,7 @@ export interface OrderPreviewResult {
   eta_minutes: number;
   requires_high_value_reconfirm: boolean;
   exceeds_user_budget: boolean;
+  user_budget_inr: number | null;
   warnings: string[];
   message: string;
 }
@@ -161,6 +163,24 @@ export async function previewOrder(
     lng: options.deliveryAddress?.lng ?? user.address.lng,
   };
 
+  const changesDeliveryCity =
+    options.deliveryAddress?.city !== undefined &&
+    options.deliveryAddress.city.trim().toLocaleLowerCase("en-IN") !==
+      user.address.city.trim().toLocaleLowerCase("en-IN");
+  if (
+    changesDeliveryCity &&
+    (options.deliveryAddress?.street === undefined ||
+      options.deliveryAddress.lat === undefined ||
+      options.deliveryAddress.lng === undefined)
+  ) {
+    throw new AppError(
+      400,
+      "COMPLETE_DELIVERY_ADDRESS_REQUIRED",
+      "Changing delivery cities requires a complete address. Update your saved delivery address in Preferences or choose a restaurant in your saved delivery city."
+    );
+  }
+  assertRestaurantCanDeliverToAddress(restaurant, deliveryAddress);
+
   const pricing = calculatePricing(validatedItems);
   const maxPrep = Math.max(...validatedItems.map((i) => i.prep_minutes));
   const etaMinutes = estimateDeliveryEtaMinutes(
@@ -234,6 +254,7 @@ export async function previewOrder(
     eta_minutes: etaMinutes,
     requires_high_value_reconfirm: requiresHighValueReconfirm,
     exceeds_user_budget: exceedsUserBudget,
+    user_budget_inr: user.profile.budget ?? null,
     warnings,
     message: requiresHighValueReconfirm
       ? `Total is ₹${pricing.total} (above ₹${highValueThreshold}). Please explicitly confirm before placing the order.`
@@ -244,6 +265,67 @@ export async function previewOrder(
 export interface PlaceOrderInput {
   confirmationId: string;
   highValueConfirmed?: boolean;
+  budgetConfirmed?: boolean;
+}
+
+export async function confirmOrderBudget(
+  userId: string,
+  confirmationId: string
+): Promise<void> {
+  const user = await getUserOrThrow(userId);
+  const confirmation = await OrderConfirmation.findOne({
+    confirmationId,
+    userId: user._id,
+  });
+  if (!confirmation) {
+    throw new AppError(
+      404,
+      "INVALID_CONFIRMATION_ID",
+      "Confirmation ID is invalid or does not belong to this user"
+    );
+  }
+  if (confirmation.used) {
+    throw new AppError(
+      409,
+      "CONFIRMATION_ALREADY_USED",
+      "This confirmation ID has already been used."
+    );
+  }
+  if (confirmation.expiresAt.getTime() <= Date.now()) {
+    throw new AppError(
+      410,
+      "CONFIRMATION_EXPIRED",
+      "This confirmation ID has expired. Please preview the order again."
+    );
+  }
+  if (
+    user.profile.budget == null ||
+    confirmation.pricing.total <= user.profile.budget
+  ) {
+    throw new AppError(
+      409,
+      "BUDGET_CONFIRMATION_NOT_REQUIRED",
+      "The order does not exceed the user's saved budget."
+    );
+  }
+
+  const updated = await OrderConfirmation.findOneAndUpdate(
+    {
+      confirmationId,
+      userId: user._id,
+      used: false,
+      expiresAt: { $gt: new Date() },
+    },
+    { $set: { budgetConfirmed: true } },
+    { returnDocument: "after" }
+  );
+  if (!updated) {
+    throw new AppError(
+      409,
+      "CONFIRMATION_EXPIRED",
+      "This confirmation ID expired or was already used."
+    );
+  }
 }
 
 export interface OrderView {
@@ -386,6 +468,7 @@ export async function placeOrder(
       "This restaurant is currently closed and cannot accept orders"
     );
   }
+  assertRestaurantCanDeliverToAddress(restaurant, confirmation.deliveryAddress);
 
   // Revalidate live dish availability, prices, and user dietary/allergen constraints
   const dishIds = confirmation.items.map((i) => i.dishId);
@@ -424,6 +507,36 @@ export async function placeOrder(
       {
         total: confirmation.pricing.total,
         threshold: highValueThreshold,
+        confirmation_id: confirmationId,
+      }
+    );
+  }
+
+  if (
+    user.profile.budget != null &&
+    confirmation.pricing.total > user.profile.budget &&
+    confirmation.budgetConfirmed !== true
+  ) {
+    if (input.budgetConfirmed === true) {
+      await confirmOrderBudget(userId, confirmationId);
+      throw new AppError(
+        409,
+        "BUDGET_RECONFIRMATION_RECORDED",
+        "Budget confirmation recorded. Submit a separate request to place the order.",
+        {
+          total: confirmation.pricing.total,
+          budget: user.profile.budget,
+          confirmation_id: confirmationId,
+        }
+      );
+    }
+    throw new AppError(
+      409,
+      "BUDGET_RECONFIRMATION_REQUIRED",
+      `Order total ₹${confirmation.pricing.total} exceeds your saved budget of ₹${user.profile.budget}. Explicit budget confirmation is required.`,
+      {
+        total: confirmation.pricing.total,
+        budget: user.profile.budget,
         confirmation_id: confirmationId,
       }
     );

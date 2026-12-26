@@ -21,6 +21,21 @@ export class AppError extends Error {
   }
 }
 
+function isDatabaseUnavailableError(err: unknown): err is Error {
+  if (!(err instanceof Error)) {
+    return false;
+  }
+  if (/buffering timed out|before initial connection is complete/i.test(err.message)) {
+    return true;
+  }
+  return [
+    "MongooseServerSelectionError",
+    "MongoServerSelectionError",
+    "MongoNetworkError",
+    "MongoNotConnectedError",
+  ].includes(err.name);
+}
+
 export function notFoundHandler(req: Request, res: Response): void {
   res.status(404).json({
     error: {
@@ -56,6 +71,19 @@ export function errorHandler(
           path: i.path.join("."),
           message: i.message,
         })),
+      },
+    });
+    return;
+  }
+
+  if (isDatabaseUnavailableError(err)) {
+    logger.warn("Database-backed request failed while MongoDB is unavailable", {
+      errorName: err.name,
+    });
+    res.status(503).json({
+      error: {
+        code: "DATABASE_UNAVAILABLE",
+        message: "Database is temporarily unavailable. Please try again shortly.",
       },
     });
     return;

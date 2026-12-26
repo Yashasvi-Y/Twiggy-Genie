@@ -7,6 +7,10 @@ import { signAccessToken } from "../../../middleware/auth.js";
 import { buildDefaultAddress, normalizeAllergens } from "./safety.js";
 
 const BCRYPT_ROUNDS = 10;
+const DUMMY_PASSWORD_HASH = bcrypt.hash(
+  "twiggy-genie-invalid-account-password",
+  BCRYPT_ROUNDS
+);
 
 export interface PublicUser {
   id: string;
@@ -47,6 +51,7 @@ export interface SignupInput {
   name: string;
   email: string;
   password: string;
+  isDemoUser?: boolean;
   city?: string;
   diet?: Diet;
   allergens?: string[];
@@ -63,12 +68,14 @@ export async function signup(
     throw new AppError(409, "EMAIL_ALREADY_EXISTS", "An account with this email already exists");
   }
 
-  const city = input.address?.city?.trim() || input.city?.trim() || "Bengaluru";
-  const defaultAddr = buildDefaultAddress(city);
+  const profileCity =
+    input.city?.trim() || input.address?.city?.trim() || "Bengaluru";
+  const deliveryCity = input.address?.city?.trim() || profileCity;
+  const defaultAddr = buildDefaultAddress(deliveryCity);
   const address: AddressSnapshot = {
     label: input.address?.label?.trim() || defaultAddr.label,
     street: input.address?.street?.trim() || defaultAddr.street,
-    city,
+    city: deliveryCity,
     lat: input.address?.lat ?? defaultAddr.lat,
     lng: input.address?.lng ?? defaultAddr.lng,
   };
@@ -80,10 +87,11 @@ export async function signup(
     passwordHash,
     role: "user",
     isEvalUser: false,
+    isDemoUser: input.isDemoUser ?? false,
     profile: {
       diet: input.diet ?? "nonveg",
       allergens: normalizeAllergens(input.allergens),
-      city,
+      city: profileCity,
       budget: input.budget ?? null,
     },
     address,
@@ -109,6 +117,7 @@ export async function login(
   const email = input.email.trim().toLowerCase();
   const user = await User.findOne({ email }).select("+passwordHash");
   if (!user) {
+    await bcrypt.compare(input.password, await DUMMY_PASSWORD_HASH);
     throw new AppError(401, "INVALID_CREDENTIALS", "Invalid email or password");
   }
 
@@ -203,11 +212,7 @@ export async function updateUserProfile(
     user.profile.allergens = normalizeAllergens(input.allergens);
   }
   if (input.city !== undefined) {
-    const newCity = input.city.trim();
-    user.profile.city = newCity;
-    if (!input.address) {
-      user.address = buildDefaultAddress(newCity);
-    }
+    user.profile.city = input.city.trim();
   }
   if (input.budget !== undefined) {
     user.profile.budget = input.budget;
@@ -222,9 +227,6 @@ export async function updateUserProfile(
       lat: input.address.lat ?? (targetCity === user.address.city ? user.address.lat : fallback.lat),
       lng: input.address.lng ?? (targetCity === user.address.city ? user.address.lng : fallback.lng),
     };
-    if (input.city === undefined) {
-      user.profile.city = targetCity;
-    }
   }
 
   await user.save();

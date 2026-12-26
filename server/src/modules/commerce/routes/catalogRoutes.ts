@@ -2,6 +2,7 @@ import { Router, type Request } from "express";
 import { z } from "zod";
 import { DIETS } from "../../../models/types.js";
 import { optionalAuth } from "../../../middleware/auth.js";
+import { requireDatabase } from "../../../middleware/requireDatabase.js";
 import { getUserOrThrow } from "../services/authService.js";
 import {
   getRestaurantById,
@@ -80,7 +81,7 @@ async function resolveUserContext(req: Request): Promise<UserCatalogContext | un
 
 export const catalogRouter = Router();
 
-catalogRouter.get("/restaurants", optionalAuth, async (req, res) => {
+catalogRouter.get("/restaurants", optionalAuth, requireDatabase, async (req, res) => {
   const q = searchRestaurantsQuerySchema.parse(req.query);
   const userCtx = await resolveUserContext(req);
   const result = await searchRestaurants(
@@ -106,13 +107,13 @@ catalogRouter.get("/restaurants", optionalAuth, async (req, res) => {
   res.json(result);
 });
 
-catalogRouter.get("/restaurants/:id", optionalAuth, async (req, res) => {
+catalogRouter.get("/restaurants/:id", optionalAuth, requireDatabase, async (req, res) => {
   const userCtx = await resolveUserContext(req);
   const restaurant = await getRestaurantById(String(req.params.id), userCtx);
   res.json({ restaurant });
 });
 
-catalogRouter.get("/restaurants/:id/menu", optionalAuth, async (req, res) => {
+catalogRouter.get("/restaurants/:id/menu", optionalAuth, requireDatabase, async (req, res) => {
   const q = menuQuerySchema.parse(req.query);
   const userCtx = await resolveUserContext(req);
   const result = await getRestaurantMenu(
@@ -130,7 +131,7 @@ catalogRouter.get("/restaurants/:id/menu", optionalAuth, async (req, res) => {
   res.json(result);
 });
 
-catalogRouter.get("/dishes/search", optionalAuth, async (req, res) => {
+catalogRouter.get("/dishes/search", optionalAuth, requireDatabase, async (req, res) => {
   const q = searchDishesQuerySchema.parse(req.query);
   const userCtx = await resolveUserContext(req);
   const result = await searchDishes(

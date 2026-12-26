@@ -8,3 +8,13 @@ export {
   type IOrderConfirmation,
 } from "./OrderConfirmation.js";
 export { Order, type IOrder, type StatusHistoryEntry } from "./Order.js";
+export {
+  Conversation,
+  type IConversation,
+  type PendingOrderConfirmation,
+} from "./Conversation.js";
+export {
+  GenieMessage,
+  type IGenieMessage,
+  type GenieMessageRole,
+} from "./Message.js";

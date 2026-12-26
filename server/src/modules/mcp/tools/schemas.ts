@@ -159,12 +159,37 @@ export const getMenuOutputSchema = {
 };
 
 export const addToCartInputSchema = {
-  dish_id: z.string().min(1).describe("Dish ID to add, e.g. 'D0001'."),
-  quantity: z.number().int().min(1).max(50).optional().describe("Quantity to add (default 1, max 50)."),
+  dish_id: z.string().min(1).describe("Dish ID to add, e.g. 'D0001'. Verify the exact dish on the current menu first."),
+  quantity: z.number().int().min(1).max(50).optional().describe("Quantity to add to the cart (default 1, max 50). This increases existing quantity; it never decreases or removes items."),
   clear_if_different_restaurant: z.boolean().optional().describe("Set true only when explicitly switching the cart to a different restaurant."),
 };
 
+export const setCartItemQuantityInputSchema = {
+  dish_id: z.string().min(1).describe("Dish ID already in the cart."),
+  quantity: z.number().int().min(1).max(50).describe("The exact total quantity to keep in the cart, not a quantity to add."),
+};
+
+export const adjustCartItemQuantityInputSchema = {
+  dish_id: z.string().min(1).describe("Dish ID already in the cart."),
+  change_by: z.number().int().min(-50).max(50).refine((value) => value !== 0).describe("Signed quantity change: negative reduces the existing quantity, positive increases it. A result of zero removes the item; values below zero are rejected."),
+};
+
+export const removeFromCartInputSchema = {
+  dish_id: z.string().min(1).describe("Remove this dish completely from the authenticated user's cart."),
+};
+
 export const viewCartOutputSchema = cartViewOutputSchema;
+
+export const cartMutationOutputSchema = {
+  ...cartViewOutputSchema,
+  cart_operation: z.object({
+    type: z.enum(["added", "quantity_set", "quantity_adjusted", "removed"]),
+    dishId: z.string(),
+    name: z.string(),
+    previousQuantity: z.number(),
+    quantity: z.number(),
+  }),
+};
 
 export const previewOrderInputSchema = {
   delivery_address: z
@@ -194,6 +219,7 @@ export const previewOrderOutputSchema = {
   eta_minutes: z.number(),
   requires_high_value_reconfirm: z.boolean(),
   exceeds_user_budget: z.boolean(),
+  user_budget_inr: z.number().nullable(),
   warnings: z.array(z.string()),
   message: z.string(),
 };
@@ -201,6 +227,7 @@ export const previewOrderOutputSchema = {
 export const placeOrderInputSchema = {
   confirmation_id: z.string().min(1).describe("Valid, unexpired, single-use confirmation_id returned by preview_order."),
   high_value_confirmed: z.boolean().optional().describe("Must be true when order total exceeds ₹2,000 and the user has explicitly reconfirmed."),
+  budget_confirmed: z.boolean().optional().describe("For an over-budget order, set true only in response to the user's separate, explicit budget approval. This records budget approval and does not place the order until a later call."),
 };
 
 export const placeOrderOutputSchema = {

@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../../../middleware/auth.js";
+import { requireDatabase } from "../../../middleware/requireDatabase.js";
 import {
   cancelOrder,
   getOrder,
@@ -30,6 +31,8 @@ const placeOrderSchema = z.object({
   confirmation_id: z.string().optional(),
   highValueConfirmed: z.boolean().optional(),
   high_value_confirmed: z.boolean().optional(),
+  budgetConfirmed: z.boolean().optional(),
+  budget_confirmed: z.boolean().optional(),
 });
 
 const cancelOrderSchema = z
@@ -41,7 +44,7 @@ const cancelOrderSchema = z
 
 export const orderRouter = Router();
 
-orderRouter.use(requireAuth);
+orderRouter.use(requireAuth, requireDatabase);
 
 orderRouter.post("/preview", async (req, res) => {
   const body = previewSchema.parse(req.body ?? {});
@@ -56,10 +59,13 @@ orderRouter.post("/", async (req, res) => {
   const confirmationId = body.confirmationId ?? body.confirmation_id ?? "";
   const highValueConfirmed =
     body.highValueConfirmed ?? body.high_value_confirmed ?? false;
+  const budgetConfirmed =
+    body.budgetConfirmed ?? body.budget_confirmed ?? false;
 
   const order = await placeOrder(req.user!.id, {
     confirmationId,
     highValueConfirmed,
+    budgetConfirmed,
   });
   res.status(201).json({ order });
 });

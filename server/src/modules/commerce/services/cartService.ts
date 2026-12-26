@@ -5,6 +5,10 @@ import { AppError } from "../../../middleware/errorHandler.js";
 import { estimateDeliveryEtaMinutes } from "../../../utils/geo.js";
 import { getUserOrThrow } from "./authService.js";
 import { assertDishSafety, sanitizeUntrustedText } from "./safety.js";
+import {
+  assertRestaurantCanDeliverToAddress,
+  isRestaurantServiceable,
+} from "./deliveryService.js";
 
 const MAX_ITEM_QUANTITY = 50;
 
@@ -65,6 +69,9 @@ export async function getCart(userId: string): Promise<CartView> {
   }
 
   const restaurant = await Restaurant.findOne({ id: cart.restaurantId }).lean();
+  const serviceable = Boolean(
+    restaurant && isRestaurantServiceable(restaurant, user.address)
+  );
   const dishIds = cart.items.map((i) => i.dishId);
   const liveDishes = await Dish.find({ id: { $in: dishIds } }).lean();
   const dishMap = new Map(liveDishes.map((d) => [d.id, d]));
@@ -83,14 +90,21 @@ export async function getCart(userId: string): Promise<CartView> {
       allergens: live ? [...live.allergens] : [...item.allergens],
       prep_minutes: prepMinutes,
       lineTotal: Math.round(unitPrice * item.quantity * 100) / 100,
-      available: Boolean(live && restaurant && restaurant.is_open),
+      available: Boolean(
+        live &&
+          restaurant &&
+          live.restaurant_id === restaurant.id &&
+          restaurant.is_open &&
+          serviceable
+      ),
     };
   });
 
   const pricing = calculatePricing(items);
   const itemCount = items.reduce((sum, i) => sum + i.quantity, 0);
   const maxPrep = Math.max(...items.map((i) => i.prep_minutes));
-  const etaMinutes = restaurant
+  const allItemsAvailable = items.every((item) => item.available);
+  const etaMinutes = restaurant && serviceable && allItemsAvailable
     ? estimateDeliveryEtaMinutes(
         maxPrep,
         { lat: restaurant.lat, lng: restaurant.lng },
@@ -192,6 +206,8 @@ export async function addCartItem(
     cart.restaurantId = restaurant.id;
   }
 
+  assertRestaurantCanDeliverToAddress(restaurant, user.address);
+
   const existing = cart.items.find((i) => i.dishId === dish.id);
   if (existing) {
     const newQty = existing.quantity + quantity;
@@ -259,6 +275,13 @@ export async function updateCartItem(
   if (!dish) {
     throw new AppError(404, "DISH_NOT_FOUND", `Dish '${dishId}' is no longer available`);
   }
+  if (dish.restaurant_id !== cart.restaurantId) {
+    throw new AppError(
+      409,
+      "ITEM_UNAVAILABLE",
+      `Dish '${dish.name}' is no longer available at this cart's restaurant`
+    );
+  }
 
   const restaurant = await Restaurant.findOne({ id: dish.restaurant_id }).lean();
   if (!restaurant || !restaurant.is_open) {
@@ -282,6 +305,41 @@ export async function updateCartItem(
   cart.markModified("items");
   await cart.save();
   return getCart(userId);
+}
+
+export async function adjustCartItemQuantity(
+  userId: string,
+  dishId: string,
+  changeBy: number
+): Promise<CartView> {
+  if (
+    !Number.isInteger(changeBy) ||
+    changeBy === 0 ||
+    Math.abs(changeBy) > MAX_ITEM_QUANTITY
+  ) {
+    throw new AppError(
+      400,
+      "INVALID_QUANTITY_CHANGE",
+      `Quantity change must be a non-zero integer between -${MAX_ITEM_QUANTITY} and ${MAX_ITEM_QUANTITY}`
+    );
+  }
+
+  const cart = await Cart.findOne({ userId });
+  const existing = cart?.items.find((item) => item.dishId === dishId);
+  if (!existing) {
+    throw new AppError(404, "CART_ITEM_NOT_FOUND", `Dish '${dishId}' is not in your cart`);
+  }
+
+  const nextQuantity = existing.quantity + changeBy;
+  if (nextQuantity < 0 || nextQuantity > MAX_ITEM_QUANTITY) {
+    throw new AppError(
+      400,
+      "INVALID_QUANTITY",
+      `The requested change would put this item quantity outside the range 0 to ${MAX_ITEM_QUANTITY}`
+    );
+  }
+
+  return updateCartItem(userId, dishId, nextQuantity);
 }
 
 export async function removeCartItem(
